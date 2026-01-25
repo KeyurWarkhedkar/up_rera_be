@@ -1,805 +1,1050 @@
-// adapters/delhi.js
-const https = require("https");
-
-const insecureAgent = new https.Agent({
-  keepAlive: true,
-  rejectUnauthorized: false,
-});
-
-const cheerio = require("cheerio");
-// const https = require("https");
+// adapters/up.js
 const axios = require("axios");
+const cheerio = require("cheerio");
+const { v4: uuidv4 } = require("uuid");
+const { URLSearchParams } = require("url");
 
-// const insecureAgent = new https.Agent({
-//   rejectUnauthorized: false,
-// });
+const SESSIONS = new Map();
 
-const BASE_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
-  Accept:
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Accept-Encoding": "gzip, deflate",
-  Referer: "https://rera.delhi.gov.in/",
-  Connection: "keep-alive",
-  "Upgrade-Insecure-Requests": "1",
-};
+const TARGET_BASE = "https://efilingreat.up.gov.in";
+const TARGET_PAGE = `${TARGET_BASE}/upreat/case_status.php`;
 
-function emptySuccess(res) {
-  return res.json({
-    success: true,
-    count: 0,
-    headers: [],
-    rows: [],
-  });
-}
-
-const axiosClient = axios.create({
-  timeout: 30000,
-  headers: BASE_HEADERS,
-  httpsAgent: insecureAgent,
-});
-
-function debug(label, value) {
-  console.log(`\n===== ${label} =====`);
-  console.log(value);
-}
-function hasValidTable(html) {
-  return typeof html === "string" && html.includes("<table");
-}
-
-/* --------------------------------------------------
-   DELHI RERA – NEW PORTAL (NO CAPTCHA)
--------------------------------------------------- */
-
-/* --------------------------------------------------
-   URL MAP (EXACTLY AS PER NEW SITE)
--------------------------------------------------- */
-
-const URLS = {
-  // ===== ONGOING (already working) =====
-  ongoingComplaints: "https://rera.delhi.gov.in/all-ongoing-complaints-stats",
-  executionCases: "https://rera.delhi.gov.in/all-execution-cases",
-
-  registrationAgentCases:
-    "https://rera.delhi.gov.in/cases-against-registration-of-real-estate-agents",
-
-  registrationProjectCases:
-    "https://rera.delhi.gov.in/cases-against-registration-of-real-estate-projects",
-
-  generalAgentCases:
-    "https://rera.delhi.gov.in/cases_against_registered_agents",
-
-  generalProjectCases:
-    "https://rera.delhi.gov.in/cases_against_registered_projects",
-
-  suoMotoAgent: "https://rera.delhi.gov.in/suo-moto-case-agent",
-  suoMotoProject: "https://rera.delhi.gov.in/suo-moto-case-project",
-  aoSuoMotoProject: "https://rera.delhi.gov.in/ao-suo-moto-case-project",
-  suoMotoGeneral: "https://rera.delhi.gov.in/suo-moto-case-general-complaint",
-
-  // ===== DISPOSED (NEW) =====
-  disposedComplaints:
-    "https://rera.delhi.gov.in/all-disposed-off-complaints-stats",
-
-  disposedExecutionCases:
-    "https://rera.delhi.gov.in/all-disposed-off-execution-cases",
-
-  disposedRegistrationAgentCases:
-    "https://rera.delhi.gov.in/all-disposed-off-cases-against-registration-of-real-estate-agents",
-
-  disposedRegistrationProjectCases:
-    "https://rera.delhi.gov.in/all-disposed-off-cases-against-registration-of-real-estate-projects",
-
-  disposedGeneralAgentCases:
-    "https://rera.delhi.gov.in/all_disposed_off_cases_against_registered_agents",
-
-  disposedGeneralProjectCases:
-    "https://rera.delhi.gov.in/all_disposed_off_cases_against_registered_projects",
-
-  disposedSuoMotoAgent:
-    "https://rera.delhi.gov.in/all-disposed-off-suo-moto-case-agent",
-
-  disposedSuoMotoProject:
-    "https://rera.delhi.gov.in/all-disposed-off-suo-moto-case-project",
-};
-
-/* --------------------------------------------------
-   COMMON SCRAPER
--------------------------------------------------- */
-
-async function scrapeTable(url) {
-  const resp = await axiosClient.get(url, {
-    // httpsAgent: insecureAgent,
-
-    validateStatus: () => true,
-  });
-
-  if (!hasValidTable(resp.data)) {
-    return null;
-  }
-
-  const html = resp.data;
-
-  const $ = cheerio.load(html);
-
-  // 🔑 Try multiple known table patterns
-  let rows = [];
-
-  const table = $("table.views-table").length
-    ? $("table.views-table")
-    : $("table table").first();
-
-  table.find("tbody tr").each((_, tr) => {
-    const tds = $(tr).find("td");
-    if (!tds.length) return;
-
-    rows.push(tds.map((_, td) => $(td).text().trim()).get());
-  });
-
-  return rows;
-}
-
-async function scrapeExecutionCases(url) {
-  const resp = await axiosClient.get(url, {
-    // httpsAgent: insecureAgent,
-
-    timeout: 30000,
-    responseType: "text",
-    validateStatus: () => true, // 👈 CRITICAL (ignore fake 500)
-  });
-
-  // 🔑 Validate HTML, not status code
-  if (!hasValidTable(resp.data)) {
-    return null;
-  }
-
-  const $ = cheerio.load(resp.data);
-
-  /* ---------------- HEADERS ---------------- */
-
-  const headers = [];
-  $("table.views-table thead th").each((_, th) => {
-    const h = $(th).text().replace(/\s+/g, " ").trim();
-    if (h) headers.push(h);
-  });
-
-  if (!headers.length) {
-    throw new Error("Execution table headers not found");
-  }
-
-  /* ---------------- ROWS ---------------- */
-
-  const rows = [];
-
-  $("table.views-table tbody tr").each((_, tr) => {
-    const tds = $(tr).find("td");
-    if (!tds.length) return;
-
-    const row = {};
-
-    tds.each((i, td) => {
-      const cellText = $(td).text().replace(/\s+/g, " ").trim();
-      const links = [];
-
-      $(td)
-        .find("a")
-        .each((_, a) => {
-          let href = $(a).attr("href");
-          const text = $(a).text().trim();
-
-          if (href) {
-            if (!href.startsWith("http")) {
-              href = "https://rera.delhi.gov.in" + href;
-            }
-            links.push({ text, link: href });
-          }
-        });
-
-      // If multiple links exist → return array
-      if (links.length) {
-        row[headers[i] || `col_${i}`] = links;
-      } else {
-        row[headers[i] || `col_${i}`] = cellText || null;
-      }
-    });
-
-    rows.push(row);
-  });
-
-  return {
-    headers,
-    rows,
-  };
-}
-
-async function scrapeAgentRegistrationCases(url) {
-  const resp = await axiosClient.get(url, {
-    // httpsAgent: insecureAgent,
-
-    timeout: 30000,
-    responseType: "text",
-    validateStatus: () => true, // 👈 CRITICAL (Delhi fake 500)
-  });
-
-  // 🔑 Ignore HTTP status, validate HTML instead
-  if (!hasValidTable(resp.data)) {
-    return null;
-  }
-
-  const $ = cheerio.load(resp.data);
-
-  /* ---------------- HEADERS ---------------- */
-
-  const headers = [];
-  $("table.views-table thead th").each((_, th) => {
-    const header = $(th).text().replace(/\s+/g, " ").trim();
-    if (header) headers.push(header);
-  });
-
-  if (!headers.length) {
-    throw new Error("Table headers not found");
-  }
-
-  /* ---------------- ROWS ---------------- */
-
-  const rows = [];
-
-  $("table.views-table tbody tr").each((_, tr) => {
-    const tds = $(tr).find("td");
-    if (!tds.length) return;
-
-    const rowObj = {};
-
-    tds.each((i, td) => {
-      const value = $(td).text().replace(/\s+/g, " ").trim();
-      rowObj[headers[i] || `col_${i}`] = value || null;
-    });
-
-    rows.push(rowObj);
-  });
-
-  return {
-    headers,
-    rows,
-  };
-}
-
-async function scrapeDrupalViewsTable(url) {
-  const resp = await axiosClient.get(url, {
-    // httpsAgent: insecureAgent,
-
-    timeout: 30000,
-    responseType: "text",
-    validateStatus: () => true, // ignore fake 500
-  });
-
-  if (!hasValidTable(resp.data)) {
-    return null;
-  }
-
-  const $ = cheerio.load(resp.data);
-
-  const table = $("table.views-table").length
-    ? $("table.views-table")
-    : $("table").first();
-
-  /* ---------- HEADERS ---------- */
-  let headers = [];
-  let headerFromFirstRow = false;
-
-  // 1️⃣ thead headers
-  table.find("thead th").each((_, th) => {
-    const h = $(th).text().replace(/\s+/g, " ").trim();
-    if (h) headers.push(h);
-  });
-
-  // 2️⃣ fallback: first row td headers
-  if (!headers.length) {
-    const firstRowTds = table.find("tbody tr").first().find("td");
-    firstRowTds.each((_, td) => {
-      const h = $(td).text().replace(/\s+/g, " ").trim();
-      if (h) headers.push(h);
-    });
-    headerFromFirstRow = true;
-  }
-
-  if (!headers.length) {
-    throw new Error("Table headers not found");
-  }
-
-  /* ---------- ROWS ---------- */
-  /* ---------- ROWS ---------- */
-  const rows = [];
-
-  const bodyRows = headerFromFirstRow
-    ? table.find("tbody tr").slice(1)
-    : table.find("tbody tr");
-
-  bodyRows.each((_, tr) => {
-    const tds = $(tr).find("td");
-    if (!tds.length) return;
-
-    const row = {};
-
-    tds.each((i, td) => {
-      let text = $(td).text().replace(/\s+/g, " ").trim();
-      const links = [];
-
-      $(td)
-        .find("a")
-        .each((_, a) => {
-          let href = $(a).attr("href");
-          const text = $(a).text().trim();
-
-          if (href) {
-            if (!href.startsWith("http")) {
-              href = "https://rera.delhi.gov.in" + href;
-            }
-            links.push({ text, link: href });
-          }
-        });
-
-      row[headers[i] || `col_${i}`] = links.length ? links : text || null;
-    });
-
-    rows.push(row);
-  });
-
-  return {
-    headers,
-    rows,
-  };
-}
-
-async function getDisposedCases(req, res) {
+async function advocateAutocomplete(req, res) {
   try {
-    const key = req.params.type.replace(/[-_]/g, "").toLowerCase();
-
-    const urlMap = {
-      complaints: URLS.disposedComplaints,
-      execution: URLS.disposedExecutionCases,
-      registrationagents: URLS.disposedRegistrationAgentCases,
-      registrationprojects: URLS.disposedRegistrationProjectCases,
-      generalagents: URLS.disposedGeneralAgentCases,
-      generalprojects: URLS.disposedGeneralProjectCases,
-      suomotoagent: URLS.disposedSuoMotoAgent,
-      suomotoproject: URLS.disposedSuoMotoProject,
-    };
-
-    const url = urlMap[key];
-    if (!url) {
-      return res.status(400).json({ error: "Invalid disposed case type" });
+    const { term } = req.body;
+    if (!term || term.length < 1) {
+      return res.json([]);
     }
 
-    const data =
-      key === "execution"
-        ? await scrapeExecutionCases(url)
-        : await scrapeDrupalViewsTable(url);
-
-    res.json({
-      success: true,
-      type: key,
-      count: data.rows.length,
-      ...data,
-    });
-  } catch (err) {
-    console.error("Disposed cases error:", err.message);
-    res.status(500).json({ error: err.message });
-  }
-}
-
-/* --------------------------------------------------
-   CONTROLLERS
--------------------------------------------------- */
-async function getAoSuoMotoProject(req, res) {
-  try {
-    const data = await scrapeAoSuoMotoProject(URLS.aoSuoMotoProject);
-
-    if (!data) {
-      return emptySuccess(res); // ✅ NO CASES FOUND
+    // ⚠️ Create or reuse session
+    let sess;
+    for (const s of SESSIONS.values()) {
+      sess = s;
+      break;
     }
 
-    return res.json({
-      success: true,
-      count: data.rows.length,
-      ...data,
-    });
-  } catch (e) {
-    console.error("AO Suo Moto error:", e.message);
-    return res.status(500).json({ error: "Internal Server Error" });
-  }
-}
-
-// async function getOngoingComplaints(req, res) {
-//   try {
-//     const resp = await axiosClient.get(URLS.ongoingComplaints, {
-//       // httpsAgent: insecureAgent,
-
-//       validateStatus: () => true,
-//     });
-
-//     if (!hasValidTable(resp.data)) {
-//       return null;
-//     }
-
-//     const html = resp.data;
-
-//     const $ = cheerio.load(html);
-
-//     const rows = [];
-
-//     $("table.views-table tbody tr").each((_, tr) => {
-//       const tds = $(tr).find("td");
-//       if (tds.length < 9) return;
-
-//       rows.push({
-//         caseNo: tds.eq(1).text().trim(),
-//         filedOn: tds.eq(2).text().trim(),
-//         complainant: tds.eq(3).text().trim(),
-//         respondent: tds.eq(4).text().trim(),
-//         noticeLink:
-//           tds.eq(5).length && tds.eq(5).find("a").length
-//             ? tds.eq(5).find("a").attr("href")
-//             : null,
-//         lastHearing: tds.eq(6).text().trim(),
-//         orderLink:
-//           tds.eq(7).length && tds.eq(7).find("a").length
-//             ? tds.eq(7).find("a").attr("href")
-//             : null,
-//         nextHearing: tds.eq(8).text().trim(),
-//       });
-//     });
-
-//     res.json({ success: true, count: rows.length, rows });
-//   } catch (err) {
-//     console.error("Delhi ongoing error:", err);
-//     res.status(500).json({ error: err.message });
-//   }
-// }
-
-async function getOngoingComplaints(req, res) {
-  try {
-    let page = 0;
-    let allRows = [];
-    let hasNextPage = true;
-
-    while (hasNextPage) {
-      const url = `${URLS.ongoingComplaints}?page=${page}`;
-      const resp = await axiosClient.get(url, {
-        validateStatus: () => true,
-      });
-
-      console.log("\n==============================");
-      console.log("PAGE:", page);
-      console.log("HTML LENGTH:", resp.data?.length);
-      console.log(
-        "HAS TABLE:",
-        typeof resp.data === "string" && resp.data.includes("<table"),
-      );
-
-      if (!hasValidTable(resp.data)) break;
-
-      const $ = cheerio.load(resp.data);
-      const rows = [];
-
-      $("table.views-table tbody tr").each((_, tr) => {
-        const tds = $(tr).find("td");
-        if (tds.length < 9) return;
-        // ---- NOTICE PDFs ----
-        const noticeLinks = [];
-        tds
-          .eq(5)
-          .find("a")
-          .each((_, a) => {
-            let href = $(a).attr("href");
-            const text = $(a).text().trim();
-
-            if (href) {
-              if (!href.startsWith("http")) {
-                href = "https://rera.delhi.gov.in" + href;
-              }
-              noticeLinks.push({ text, link: href });
-            }
-          });
-
-        // ---- ORDER / JUDGEMENT PDFs ----
-        const orderLinks = [];
-        tds
-          .eq(7)
-          .find("a")
-          .each((_, a) => {
-            let href = $(a).attr("href");
-            const text = $(a).text().trim();
-
-            if (href) {
-              if (!href.startsWith("http")) {
-                href = "https://rera.delhi.gov.in" + href;
-              }
-              orderLinks.push({ text, link: href });
-            }
-          });
-
-        const rowObj = {
-          caseNo: tds.eq(1).text().trim(),
-          filedOn: tds.eq(2).text().trim(),
-          complainant: tds.eq(3).text().trim(),
-          respondent: tds.eq(4).text().trim(),
-          Notice: noticeLinks.length ? noticeLinks : null,
-          Order: orderLinks.length ? orderLinks : null,
-          lastHearing: tds.eq(6).text().trim(),
-          nextHearing: tds.eq(8).text().trim(),
-        };
-
-        console.log("\n--- ROW DEBUG ---");
-        console.log("Case No:", rowObj.caseNo);
-        console.log("NOTICE TD HTML:", tds.eq(5).html());
-        console.log("ORDER TD HTML:", tds.eq(7).html());
-        console.log("NOTICE LINKS FOUND:", noticeLinks);
-        console.log("ORDER LINKS FOUND:", orderLinks);
-        console.log("FINAL ROW OBJECT:", rowObj);
-
-        rows.push(rowObj);
-      });
-
-      if (rows.length === 0) {
-        hasNextPage = false;
-      } else {
-        allRows.push(...rows);
-        page++;
-      }
+    if (!sess) {
+      return res.status(400).json({ error: "Session not initialized" });
     }
-    const headers = [
-      "Case No",
-      "Filed On",
-      "Complainant",
-      "Respondent",
-      "Notice",
-      "Last Hearing",
-      "Order",
-      "Next Hearing",
-    ];
 
-    res.json({
-      success: true,
-      count: allRows.length,
-      headers,
-      rows: allRows,
-    });
-  } catch (err) {
-    console.error("Delhi ongoing error:", err);
-    res.status(500).json({ error: err.message });
-  }
-}
+    await refreshToken(sess);
 
-async function getExecutionCases(req, res) {
-  try {
-    const data = await scrapeExecutionCases(URLS.executionCases);
-    res.json({
-      success: true,
-      count: data.rows.length,
-      ...data,
-    });
-  } catch (e) {
-    console.error("Execution cases error:", e.message);
-    res.status(500).json({ error: e.message });
-  }
-}
+    const params = new URLSearchParams();
+    params.set("action", "case_status_advocate_autocomplete");
+    params.set("term", term);
+    params.set("token", sess.tokenFields.token);
 
-async function getRegistrationAgentCases(req, res) {
-  try {
-    const rows = await scrapeAgentRegistrationCases(
-      URLS.registrationAgentCases,
-    );
-    res.json({ success: true, count: rows.length, rows });
-  } catch (e) {
-    console.error("Agent cases error:", e.message);
-    res.status(500).json({ error: e.message });
-  }
-}
-
-async function getRegistrationProjectCases(req, res) {
-  try {
-    const data = await scrapeDrupalViewsTable(URLS.registrationProjectCases);
-    res.json({ success: true, count: data.rows.length, ...data });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-}
-
-async function getGeneralAgentCases(req, res) {
-  try {
-    const data = await scrapeDrupalViewsTable(URLS.generalAgentCases);
-    res.json({ success: true, count: data.rows.length, ...data });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-}
-
-async function getGeneralProjectCases(req, res) {
-  try {
-    const data = await scrapeDrupalViewsTable(URLS.generalProjectCases);
-    res.json({ success: true, count: data.rows.length, ...data });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-}
-
-async function getSuoMotoAgent(req, res) {
-  try {
-    const ajaxResp = await axiosClient.post(
-      "https://rera.delhi.gov.in/views/ajax",
-      new URLSearchParams({
-        view_name: "suo_moto_case_agent",
-        view_display_id: "page_1",
-      }),
+    const resp = await axios.post(
+      `${TARGET_BASE}/upreat/ajax/ajax.php`,
+      params.toString(),
       {
         headers: {
-          ...BASE_HEADERS,
+          "User-Agent": "Mozilla/5.0",
+          Referer: TARGET_PAGE,
+          Cookie: sess.cookie,
           "Content-Type": "application/x-www-form-urlencoded",
           "X-Requested-With": "XMLHttpRequest",
         },
-        validateStatus: () => true,
       },
     );
 
-    const commands = ajaxResp.data || [];
-
-    const htmlCommand = commands.find(
-      (c) => c.command === "insert" && typeof c.data === "string",
-    );
-
-    // ✅ NO DATA = VALID EMPTY RESULT
-    if (!htmlCommand || !htmlCommand.data.includes("<table")) {
-      return emptySuccess(res);
+    // UP returns JSON array
+    if (Array.isArray(resp.data)) {
+      return res.json(resp.data);
     }
 
-    const data = parseDrupalViewsTableFromHtml(htmlCommand.data);
-
-    return res.json({
-      success: true,
-      count: data.rows.length,
-      ...data,
-    });
-  } catch (e) {
-    console.error("Suo Moto Agent error:", e.message);
-    // ❌ only REAL errors reach here
-    return res.status(500).json({ error: "Internal Server Error" });
+    return res.json([]);
+  } catch (err) {
+    console.error("advocateAutocomplete error:", err);
+    res.json([]);
   }
 }
 
-async function getSuoMotoProject(req, res) {
-  try {
-    const resp = await axiosClient.get(URLS.suoMotoProject, {
-      validateStatus: () => true,
-    });
+function parseCaseListTable($) {
+  const table = $("table.table").first();
+  if (!table.length) return { headers: [], rows: [] };
 
-    if (!hasValidTable(resp.data)) {
-      return emptySuccess(res); // ✅ NO DATA ≠ ERROR
-    }
+  const trs = table.find("tr");
 
-    const data = parseDrupalViewsTableFromHtml(resp.data);
+  // 1️⃣ Extract headers from THs, REMOVE Action
+  let headers = trs
+    .eq(1)
+    .find("th")
+    .map((_, th) => $(th).text().replace(/\s+/g, " ").trim())
+    .get()
+    .filter((h) => h.toLowerCase() !== "action");
 
-    return res.json({
-      success: true,
-      count: data.rows.length,
-      ...data,
-    });
-  } catch (e) {
-    console.error("Suo Moto Project error:", e.message);
-    return res.status(500).json({ error: "Internal Server Error" });
-  }
-}
-
-function parseDrupalViewsTableFromHtml(html) {
-  const $ = cheerio.load(html);
-
-  const table = $("table.views-table").length
-    ? $("table.views-table")
-    : $("table").first();
-
-  let headers = [];
-  let headerFromFirstRow = false;
-
-  table.find("thead th").each((_, th) => {
-    const h = $(th).text().replace(/\s+/g, " ").trim();
-    if (h) headers.push(h);
-  });
-
-  if (!headers.length) {
-    table
-      .find("tbody tr")
-      .first()
-      .find("td")
-      .each((_, td) => {
-        const h = $(td).text().replace(/\s+/g, " ").trim();
-        if (h) headers.push(h);
-      });
-    headerFromFirstRow = true;
-  }
-
-  if (!headers.length) {
-    throw new Error("Table headers not found");
-  }
+  // 2️⃣ Force Action as LAST column
+  headers.push("Action");
 
   const rows = [];
-  const bodyRows = headerFromFirstRow
-    ? table.find("tbody tr").slice(1)
-    : table.find("tbody tr");
 
-  bodyRows.each((_, tr) => {
+  // 3️⃣ Data rows
+  trs.slice(2).each((_, tr) => {
+    const tds = $(tr).find("td");
+    if (!tds.length) return;
+
     const row = {};
-    $(tr)
-      .find("td")
-      .each((i, td) => {
-        const text = $(td).text().replace(/\s+/g, " ").trim();
-        const links = [];
 
-        $(td)
-          .find("a")
-          .each((_, a) => {
-            let href = $(a).attr("href");
-            const text = $(a).text().trim();
+    // 4️⃣ Fill ONLY non-action columns by HEADER COUNT
+    headers.slice(0, -1).forEach((header, i) => {
+      const td = tds.eq(i);
+      const rawHtml = td.html();
 
-            if (href) {
-              if (!href.startsWith("http")) {
-                href = "https://rera.delhi.gov.in" + href;
-              }
-              links.push({ text, link: href });
-            }
-          });
+      let text = rawHtml
+        ? rawHtml
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<[^>]+>/g, "")
+            .trim()
+        : "";
 
-        row[headers[i] || `col_${i}`] = links.length ? links : text || null;
-      });
+      row[header] = text || "—";
+    });
+
+    // 5️⃣ Reliable filing / diary number extraction
+    const diaryNo = row["Filing No."] || row["Filing No"] || row["Diary No"];
+
+    // 6️⃣ ALWAYS inject Action explicitly
+    row["Action"] = diaryNo ? { text: "View", filingNo: diaryNo.trim() } : null;
+
     rows.push(row);
   });
 
   return { headers, rows };
 }
+function parseOrderHistory($) {
+  const orders = [];
 
-async function scrapeAoSuoMotoProject(url) {
-  // Step 2: Hit actual page
-  const resp = await axiosClient.get(url, {
+  $("#accordionpopup .card").each((_, card) => {
+    const title = $(card).find(".card-header").text().toLowerCase();
+    if (!title.includes("order history")) return;
+
+    $(card)
+      .find("table tbody tr")
+      .each((_, tr) => {
+        const tds = $(tr).find("td");
+        if (tds.length < 5) return;
+
+        const anchor = $(tds[4]).find("a");
+        let href = anchor.attr("href")?.trim();
+
+        // Ignore javascript links
+        if (href && href.startsWith("javascript")) {
+          href = null;
+        }
+
+        // Normalize relative paths (THIS IS THE MISSING PIECE)
+        let downloadLink = null;
+
+        if (href) {
+          if (href.startsWith("http")) {
+            downloadLink = href;
+          } else {
+            // order_view.php, uploads/, etc.
+            downloadLink = `https://efilingreat.up.gov.in/upreat/${href}`;
+          }
+        }
+
+        orders.push({
+          srNo: $(tds[0]).text().trim(),
+          uploadDate: $(tds[1]).text().trim(),
+          orderDate: $(tds[2]).text().trim(),
+          orderType: $(tds[3]).text().trim(),
+          downloadLink,
+        });
+      });
+  });
+
+  return orders;
+}
+
+function parseUpReraResponse(html) {
+  const $ = cheerio.load(html);
+
+  // IMPORTANT: extract orders BEFORE accordion parsing
+  const orders = parseOrderHistory($);
+
+  return {
+    orders,
+    sections: parseAccordion($),
+  };
+}
+
+function must(params, key, value) {
+  if (!value) throw new Error(`${key} is required`);
+  params.set(key, value);
+}
+function extractFormMeta($) {
+  const form = $("form#form_id_case_status").first();
+  const action = form.attr("action") || "/upreat/case_status.php";
+  const inputs = {};
+
+  // Get all hidden inputs from the form
+  form.find('input[type="hidden"]').each((i, el) => {
+    const name = $(el).attr("name");
+    const val = $(el).attr("value") || "";
+    if (name) {
+      console.log(`Found hidden input in form: ${name} = ${val}`);
+      inputs[name] = val;
+    }
+  });
+
+  // Check for CSRF token ANYWHERE in the page (it's outside the form!)
+  const csrfTokenInput = $("input#generate_token_csrf").first();
+  let csrfToken = "";
+
+  if (csrfTokenInput.length) {
+    csrfToken = csrfTokenInput.attr("value") || "";
+    console.log("Found CSRF token input#generate_token_csrf:", csrfToken);
+  } else {
+    // Try by name
+    csrfToken = $('input[name="generate_token_csrf"]').attr("value") || "";
+    console.log("Found CSRF token by name:", csrfToken);
+  }
+
+  // The token field name for submission is "token", not "generate_token_csrf"
+  if (csrfToken) {
+    inputs["token"] = csrfToken;
+    console.log("Added token to inputs:", csrfToken.substring(0, 20) + "...");
+  } else {
+    console.warn("⚠️ WARNING: No CSRF token found!");
+  }
+
+  let captchaInputName = "answer"; // The captcha field is always "answer"
+
+  console.log("Final inputs object:", inputs);
+
+  return { action, inputs, captchaInputName, csrfToken };
+}
+
+async function generateCaptcha(req, res) {
+  try {
+    const pageResp = await axios.get(TARGET_PAGE, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Accept: "text/html",
+        Referer: TARGET_PAGE,
+      },
+      validateStatus: () => true,
+    });
+
+    if (!pageResp.data) {
+      return res.status(502).json({ error: "Failed to fetch main page" });
+    }
+
+    const html = pageResp.data;
+
+    if (pageResp.status !== 200) {
+      return res.status(502).json({
+        error: "Failed to fetch main page",
+        status: pageResp.status,
+      });
+    }
+
+    const rawSet = pageResp.headers["set-cookie"] || [];
+    const cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
+    const $ = cheerio.load(html);
+
+    console.log("=== ALL IMG TAGS ===");
+    $("img").each((i, img) => {
+      console.log(`Image ${i}:`, {
+        src: $(img).attr("src"),
+        id: $(img).attr("id"),
+        class: $(img).attr("class"),
+        alt: $(img).attr("alt"),
+      });
+    });
+
+    // find captcha img src
+    let captchaSrc =
+      $("img[src*='captcha']").attr("src") ||
+      $("img.captcha").attr("src") ||
+      $("img[id*='captcha']").attr("src") ||
+      $("img[alt*='captcha' i]").attr("src") ||
+      "/upreat/captcha.php";
+
+    console.log("Selected captchaSrc:", captchaSrc);
+
+    // URL construction
+    if (!/^https?:\/\//i.test(captchaSrc)) {
+      if (captchaSrc.startsWith("/")) {
+        captchaSrc = `${TARGET_BASE}${captchaSrc}`;
+      } else {
+        captchaSrc = `${TARGET_BASE}/upreat/${captchaSrc}`;
+      }
+    }
+
+    // Add cache busting parameter
+    captchaSrc += `${captchaSrc.includes("?") ? "&" : "?"}_=${Date.now()}`;
+
+    console.log("Fetching captcha from:", captchaSrc);
+
+    // fetch captcha image
+    const capResp = await axios.get(captchaSrc, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Referer: TARGET_PAGE,
+        Cookie: cookie,
+      },
+      responseType: "arraybuffer",
+      validateStatus: () => true,
+    });
+
+    if (!capResp.data) {
+      return res.status(502).json({ error: "Captcha fetch failed" });
+    }
+
+    const buf = Buffer.from(capResp.data);
+
+    if (capResp.status !== 200) {
+      return res
+        .status(502)
+        .json({ error: "Failed to fetch captcha", status: capResp.status });
+    }
+
+    // Check image signatures
+    const isActuallyPng =
+      buf.slice(0, 8).toString("hex") === "89504e470d0a1a0a";
+    const isActuallyJpeg = buf.slice(0, 3).toString("hex") === "ffd8ff";
+    const isActuallyGif = buf.slice(0, 4).toString() === "GIF8";
+
+    if (isActuallyPng || isActuallyJpeg || isActuallyGif) {
+      const actualContentType = isActuallyPng
+        ? "image/png"
+        : isActuallyJpeg
+          ? "image/jpeg"
+          : "image/gif";
+
+      console.log(
+        `Correcting content-type from '${capResp.headers.get(
+          "content-type",
+        )}' to '${actualContentType}'`,
+      );
+
+      const dataUrl = `data:${actualContentType};base64,${buf.toString(
+        "base64",
+      )}`;
+
+      // extract form metadata including CSRF token
+      const formMeta = extractFormMeta($);
+
+      // Form action URL construction
+      let formAction = formMeta.action;
+      if (!formAction.startsWith("http")) {
+        if (formAction.startsWith("/")) {
+          formAction = `${TARGET_BASE}${formAction}`;
+        } else {
+          formAction = `${TARGET_BASE}/upreat/${formAction}`;
+        }
+      }
+
+      // create session
+      const sessionId = uuidv4();
+      SESSIONS.set(sessionId, {
+        cookie,
+        tokenFields: formMeta.inputs,
+        formAction: formAction,
+        captchaInputName: formMeta.captchaInputName,
+        csrfToken: formMeta.csrfToken,
+        createdAt: Date.now(),
+        rawHtmlSnapshot: html,
+      });
+
+      // cleanup old sessions
+      if (SESSIONS.size > 200) {
+        for (const [k, v] of SESSIONS) {
+          if (Date.now() - v.createdAt > 5 * 60 * 1000) SESSIONS.delete(k);
+        }
+      }
+
+      res.json({
+        sessionId,
+        captcha: dataUrl,
+        hiddenFields: Object.keys(formMeta.inputs),
+        csrfToken: formMeta.csrfToken,
+        debug: {
+          captchaUrl: captchaSrc,
+          reportedContentType: capResp.headers.get("content-type"),
+          actualContentType: actualContentType,
+        },
+      });
+    } else {
+      const text = buf.toString("utf8");
+      console.error("Captcha fetch returned non-image content:", {
+        status: capResp.status,
+        contentType: capResp.headers.get("content-type"),
+        bodyPreview: text.substring(0, 200),
+      });
+      return res.status(502).json({
+        error: "Captcha returned non-image content",
+        status: capResp.status,
+        contentType: capResp.headers.get("content-type"),
+      });
+    }
+  } catch (err) {
+    console.error("generateCaptcha error", err);
+    res
+      .status(500)
+      .json({ error: "generateCaptcha failed", details: err.message });
+  }
+}
+async function submitSearch(req, res) {
+  try {
+    const { sessionId, captchaText, formFields = {} } = req.body;
+
+    let sess = sessionId && SESSIONS.get(sessionId);
+
+    if (!sess) {
+      console.log("⚠️ submitSearch: session missing, recreating…");
+
+      const pageResp = await axios.get(TARGET_PAGE, {
+        headers: {
+          "User-Agent": "Mozilla/5.0",
+          Accept: "text/html",
+        },
+      });
+
+      const html = pageResp.data;
+      const rawSet = pageResp.headers["set-cookie"] || [];
+      const cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
+
+      const $ = cheerio.load(html);
+      const formMeta = extractFormMeta($);
+
+      const newSessionId = uuidv4();
+
+      sess = {
+        cookie,
+        tokenFields: formMeta.inputs,
+        lastSearch: {},
+        createdAt: Date.now(),
+      };
+
+      SESSIONS.set(newSessionId, sess);
+
+      // 🔥 overwrite incoming sessionId
+      req.body.sessionId = newSessionId;
+    }
+
+    let effectiveSessionId = req.body.sessionId;
+
+    const params = new URLSearchParams();
+
+    // REQUIRED BASE
+    params.set("action", "case_status_search");
+
+    params.set("token", sess.tokenFields.token);
+    params.set("answer", captchaText || "");
+
+    const searchBy = String(formFields.search_by);
+    params.set("search_by", searchBy);
+
+    const NEEDS_CASE_YEAR = ["1", "2", "3", "4", "5"];
+
+    if (NEEDS_CASE_YEAR.includes(searchBy)) {
+      must(params, "case_year", formFields.case_year);
+    }
+
+    switch (searchBy) {
+      case "1":
+        must(params, "diary_no", formFields.filing_no);
+        must(params, "case_year", formFields.case_year);
+        break;
+
+      case "2":
+        must(params, "case_type", formFields.case_type);
+        must(params, "case_year", formFields.case_year);
+        break;
+
+      case "3":
+        must(params, "case_type", formFields.case_type);
+        must(params, "case_number", formFields.case_number);
+        must(params, "case_year", formFields.case_year);
+        break;
+      case "4":
+        must(params, "party_name", formFields.party_name);
+
+        // Default to Petitioner if not sent
+        params.set("select_party", formFields.party_type || "1");
+
+        break;
+
+      case "5":
+        must(params, "advocate_name", formFields.advocate_name);
+        must(params, "case_year", formFields.case_year);
+        break;
+
+      case "6":
+        must(params, "select_judge", formFields.select_judge);
+        if (formFields.from_date) params.set("from_date", formFields.from_date);
+        if (formFields.to_date) params.set("to_date", formFields.to_date);
+        break;
+      default:
+        return res.status(400).json({ error: "Invalid search_by value" });
+    }
+
+    const ajaxUrl = `${TARGET_BASE}/upreat/ajax/ajax.php`;
+    console.log("🚀 FINAL UP PAYLOAD");
+    for (const [k, v] of params.entries()) {
+      console.log(k, "=", v);
+    }
+
+    const postResp = await axios.post(ajaxUrl, params.toString(), {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Referer: TARGET_PAGE,
+        Cookie: sess.cookie,
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      validateStatus: () => true,
+    });
+
+    if (postResp.status !== 200) {
+      return res.status(502).json({
+        error: "Search POST failed",
+        status: postResp.status,
+        bodyPreview: String(postResp.data).substring(0, 300),
+      });
+    }
+
+    const html = postResp.data;
+    const $ = cheerio.load(html);
+
+    const parsed = parseCaseListTable($);
+
+    if (!parsed.rows.length) {
+      console.log("❌ UP RAW HTML (NO ROWS)");
+      console.log(html.substring(0, 2000));
+      return res.json({
+        success: false,
+        code: "NO_RESULTS",
+        message: "No case found",
+      });
+    }
+
+    // ✅ SAVE SEARCH CONTEXT (CRITICAL FOR CASE DETAILS)
+    sess.lastSearch = {
+      search_by: searchBy,
+      case_year: formFields.case_year || "",
+    };
+
+    return res.json({
+      success: true,
+      sessionId: effectiveSessionId, // must always be trusted by frontend
+      data: {
+        headers: parsed.headers,
+        rows: parsed.rows,
+      },
+    });
+  } catch (err) {
+    console.error("submitSearch error", err);
+    res.status(500).json({ error: err.message });
+  }
+}
+
+async function findViewAction(req, res) {
+  try {
+    const pageResp = await axios.get(TARGET_PAGE, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Accept: "text/html, */*; q=0.01",
+      },
+      validateStatus: () => true,
+    });
+
+    if (!pageResp.data) {
+      return res.status(502).json({ error: "Failed to load page" });
+    }
+
+    const html = pageResp.data;
+
+    const $ = cheerio.load(html);
+
+    // Extract all JavaScript
+    const scripts = [];
+    $("script").each((i, el) => {
+      const content = $(el).html();
+      if (content) scripts.push(content);
+    });
+
+    // Look for View button or detail-related code
+    const relevantScripts = scripts.filter(
+      (s) =>
+        s.toLowerCase().includes("view") ||
+        s.toLowerCase().includes("detail") ||
+        s.toLowerCase().includes("filing") ||
+        s.toLowerCase().includes("action"),
+    );
+
+    // Also check onclick attributes
+    const buttons = [];
+    $('button, a, input[type="button"]').each((i, el) => {
+      const $el = $(el);
+      buttons.push({
+        text: $el.text().trim(),
+        onclick: $el.attr("onclick"),
+        id: $el.attr("id"),
+        class: $el.attr("class"),
+      });
+    });
+
+    res.json({
+      relevantScripts,
+      buttons: buttons.filter((b) => b.text || b.onclick),
+      allScriptCount: scripts.length,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+function extractKeyValueFromTable($, table, out) {
+  table.find("tr").each((_, tr) => {
+    const tds = $(tr).find("> td");
+
+    if (tds.length === 2) {
+      const key = $(tds[0]).text().replace(/\s+/g, " ").trim();
+      const val = $(tds[1]).text().replace(/\s+/g, " ").trim();
+      if (key) out[key] = val || "—";
+      return;
+    }
+
+    // layout row → search nested tables
+    tds.each((_, td) => {
+      const innerTables = $(td).find("table");
+      innerTables.each((_, inner) => {
+        extractKeyValueFromTable($, $(inner), out);
+      });
+    });
+  });
+}
+
+function parseAccordion($) {
+  const sections = [];
+
+  $("#accordionpopup > .card").each((_, card) => {
+    const $card = $(card);
+
+    const title = $card
+      .find(".card-header h2")
+      .text()
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const body = $card.find(".card-body").first();
+    if (!body.length) return;
+
+    const tables = body.find("> table");
+
+    // ---------------- TYPE B (Nested split tables) ----------------
+    if (tables.find("table").length) {
+      const split = [];
+
+      tables.find("> tbody > tr > td").each((_, td) => {
+        const innerTable = $(td).find("table").first();
+        if (!innerTable.length) return;
+
+        const headers = innerTable
+          .find("th")
+          .map((_, th) => $(th).text().trim())
+          .get();
+
+        const rows = [];
+        innerTable.find("tbody tr").each((_, tr) => {
+          const tds = $(tr).find("td");
+          if (!tds.length) return;
+
+          const row = {};
+          tds.each((i, td) => {
+            const link = $(td).find("a").attr("href");
+            row[headers[i]] = $(td).text().replace(/\s+/g, " ").trim();
+          });
+          rows.push(row);
+        });
+
+        split.push({ headers, rows });
+      });
+
+      sections.push({
+        title,
+        type: "split-table",
+        data: split,
+      });
+      return;
+    }
+
+    // ---------------- TYPE C / D (Grid tables) ----------------
+    if (tables.find("th").length) {
+      const headers = tables
+        .find("th")
+        .map((_, th) => $(th).text().trim())
+        .get();
+
+      const rows = [];
+      tables.find("tbody tr").each((_, tr) => {
+        const tds = $(tr).find("td");
+        if (!tds.length) return;
+
+        const row = {};
+        tds.each((i, td) => {
+          const header = headers[i] || `col${i}`;
+
+          // ✅ HEARING BUTTON (already working)
+          const btn = $(td).find("button[onclick]");
+          if (btn.length) {
+            const onclick = btn.attr("onclick");
+            const match = onclick.match(
+              /fn_case_details_hearing\('(.+?)','(.+?)'\)/,
+            );
+
+            if (match) {
+              row[header] = {
+                type: "hearing",
+                filingNo: match[1],
+                listingDate: match[2],
+              };
+              return;
+            }
+          }
+
+          // ✅ ORDER DOWNLOAD LINK (THIS WAS MISSING)
+          const anchor = $(td).find("a[href]");
+          if (header.toLowerCase() === "view" && anchor.length) {
+            let href = anchor.attr("href")?.trim();
+
+            if (href && !href.startsWith("javascript")) {
+              if (!href.startsWith("http")) {
+                href = `https://efilingreat.up.gov.in/upreat/${href}`;
+              }
+
+              row[header] = {
+                type: "order",
+                downloadLink: href,
+              };
+              return;
+            }
+          }
+
+          // ✅ DEFAULT TEXT
+          row[header] = $(td).text().replace(/\s+/g, " ").trim();
+        });
+
+        rows.push(row);
+      });
+
+      sections.push({
+        title,
+        type: "grid",
+        headers,
+        rows,
+      });
+      return;
+    }
+
+    // ---------------- TYPE A (Key-value pairs) ----------------
+    const kv = {};
+    tables.find("tr").each((_, tr) => {
+      const tds = $(tr).find("td");
+
+      if (tds.length >= 2) {
+        const k1 = $(tds[0]).text().trim();
+        const v1 = $(tds[1]).text().trim();
+        if (k1) kv[k1] = v1 || "—";
+      }
+
+      if (tds.length >= 5) {
+        const k2 = $(tds[3]).text().trim();
+        const v2 = $(tds[4]).text().trim();
+        if (k2) kv[k2] = v2 || "—";
+      }
+    });
+
+    sections.push({
+      title,
+      type: "key-value",
+      data: kv,
+    });
+  });
+
+  return sections;
+}
+async function refreshToken(sess) {
+  const pageResp = await axios.get(TARGET_PAGE, {
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      Accept: "text/html",
+      Cookie: sess.cookie,
+    },
     validateStatus: () => true,
   });
 
-  require("fs").writeFileSync("/tmp/ao_suo_moto_project.html", resp.data);
-
-  console.log("Status:", resp.status);
-
-  if (!hasValidTable(resp.data)) {
-    return null;
+  // 🔥 UPDATE COOKIE IF SERVER ROTATED IT
+  const rawSet = pageResp.headers["set-cookie"];
+  if (rawSet && rawSet.length) {
+    sess.cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
   }
 
-  return parseDrupalViewsTableFromHtml(resp.data);
+  const $ = cheerio.load(pageResp.data);
+  const formMeta = extractFormMeta($);
+
+  sess.tokenFields = formMeta.inputs;
 }
 
-async function getSuoMotoGeneral(req, res) {
+async function getCaseDetails(req, res) {
   try {
-    const data = await scrapeDrupalViewsTable(URLS.suoMotoGeneral);
-    res.json({ success: true, count: data.rows.length, ...data });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    let { sessionId, filingNo, filing_no } = req.body;
+    const finalFilingNo = filingNo || filing_no;
+
+    if (!finalFilingNo) {
+      return res.status(400).json({
+        success: false,
+        message: "filing_no is required",
+      });
+    }
+
+    // ✅ ALWAYS decide effectiveSessionId ONCE
+    let effectiveSessionId = sessionId || uuidv4();
+
+    let sess = SESSIONS.get(effectiveSessionId);
+
+    if (!sess) {
+      const pageResp = await axios.get(TARGET_PAGE, {
+        headers: {
+          "User-Agent": "Mozilla/5.0",
+          Accept: "text/html",
+        },
+      });
+
+      const rawSet = pageResp.headers["set-cookie"] || [];
+      const cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
+
+      const $ = cheerio.load(pageResp.data);
+      const formMeta = extractFormMeta($);
+
+      sess = {
+        cookie,
+        tokenFields: formMeta.inputs,
+        createdAt: Date.now(),
+      };
+
+      // ✅ STORE SESSION EXACTLY ONCE
+      SESSIONS.set(effectiveSessionId, sess);
+    }
+
+    await refreshToken(sess);
+
+    const params = new URLSearchParams();
+    params.append("action", "case_status_case_details");
+    params.append("token", sess.tokenFields.token);
+    params.append("filing_no", finalFilingNo);
+
+    const resp = await axios.post(
+      `${TARGET_BASE}/upreat/ajax/ajax.php`,
+      params.toString(),
+      {
+        headers: {
+          "User-Agent": "Mozilla/5.0",
+          Referer: TARGET_PAGE,
+          Origin: TARGET_BASE,
+          Cookie: sess.cookie,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+      },
+    );
+
+    const parsed = parseUpReraResponse(resp.data);
+
+    if (!parsed.sections || parsed.sections.length === 0) {
+      console.warn("⚠️ Empty UP RERA response, retrying once…");
+
+      await refreshToken(sess);
+
+      const retryResp = await axios.post(
+        `${TARGET_BASE}/upreat/ajax/ajax.php`,
+        params.toString(),
+        {
+          headers: {
+            "User-Agent": "Mozilla/5.0",
+            Referer: TARGET_PAGE,
+            Origin: TARGET_BASE,
+            Cookie: sess.cookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Requested-With": "XMLHttpRequest",
+          },
+        },
+      );
+
+      const retryParsed = parseUpReraResponse(retryResp.data);
+
+      if (!retryParsed.sections || retryParsed.sections.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "No case details found",
+        });
+      }
+
+      return res.json({
+        success: true,
+        sessionId: effectiveSessionId,
+        data: retryParsed,
+      });
+    }
+
+    // ✅ DO NOT generate sessionId again
+    return res.json({
+      success: true,
+      sessionId: effectiveSessionId,
+      data: parsed,
+    });
+  } catch (err) {
+    console.error("getCaseDetails error:", err);
+    res.status(500).json({ error: err.message });
   }
 }
 
-/* --------------------------------------------------
-   EXPORTS
--------------------------------------------------- */
+async function debugSession(req, res) {
+  const { sessionId } = req.params;
+  if (!sessionId)
+    return res.status(400).json({ error: "No sessionId provided" });
+
+  const sess = SESSIONS.get(sessionId);
+  if (!sess)
+    return res.status(404).json({ error: "Session not found or expired" });
+
+  res.json(sess);
+}
+function normalizeDate(ddmmyyyy) {
+  const [dd, mm, yyyy] = ddmmyyyy.split("/");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+async function getHearingDetails(req, res) {
+  let { sessionId, filingNo, listingDate } = req.body;
+
+  let effectiveSessionId = sessionId;
+  let sess = effectiveSessionId && SESSIONS.get(effectiveSessionId);
+
+  // 🔥 AUTO-RECOVER SESSION
+  if (!sess) {
+    console.log("⚠️ getHearingDetails: session missing, recreating…");
+
+    const pageResp = await axios.get(TARGET_PAGE, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Accept: "text/html",
+      },
+    });
+
+    const html = pageResp.data;
+    const rawSet = pageResp.headers["set-cookie"] || [];
+    const cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
+
+    const $ = cheerio.load(html);
+    const formMeta = extractFormMeta($);
+
+    sess = {
+      cookie,
+      tokenFields: formMeta.inputs,
+      createdAt: Date.now(),
+    };
+
+    effectiveSessionId = uuidv4();
+    SESSIONS.set(effectiveSessionId, sess);
+
+    console.log("✅ getHearingDetails: session recreated");
+  }
+  await refreshToken(sess);
+
+  const params = new URLSearchParams();
+  params.append("action", "case_status_case_details_hearing");
+  params.append("filing_no", filingNo);
+  const normalizedDate = listingDate.includes("/")
+    ? normalizeDate(listingDate)
+    : listingDate;
+
+  params.append("listing_date", normalizedDate);
+
+  params.append("token", sess.tokenFields.token);
+
+  const resp = await axios.post(
+    `${TARGET_BASE}/upreat/ajax/ajax.php`,
+    params.toString(),
+    {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Referer: TARGET_PAGE,
+        Origin: TARGET_BASE, // 🔥 REQUIRED
+        Cookie: sess.cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+    },
+  );
+
+  res.setHeader("Content-Type", "text/html");
+  res.setHeader("X-UpRera-SessionId", effectiveSessionId);
+  res.send(resp.data);
+}
+async function downloadOrder(req, res) {
+  const { sessionId, url } = req.query;
+
+  let sess = sessionId && SESSIONS.get(sessionId);
+
+  // 🔥 AUTO-RECOVER SESSION (SAME PATTERN AS OTHERS)
+  if (!sess) {
+    console.log("⚠️ downloadOrder: session missing, recreating…");
+
+    const pageResp = await axios.get(TARGET_PAGE, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Accept: "text/html",
+      },
+    });
+
+    const html = pageResp.data;
+    const rawSet = pageResp.headers["set-cookie"] || [];
+    const cookie = rawSet.map((c) => c.split(";")[0]).join("; ");
+
+    const $ = cheerio.load(html);
+    const formMeta = extractFormMeta($);
+
+    sess = {
+      cookie,
+      tokenFields: formMeta.inputs,
+      createdAt: Date.now(),
+    };
+    const effectiveSessionId = sessionId || uuidv4();
+    SESSIONS.set(effectiveSessionId, sess);
+
+    console.log("✅ downloadOrder: session recreated");
+  }
+
+  await refreshToken(sess);
+
+  const resp = await axios.get(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      Referer: TARGET_PAGE,
+      Cookie: sess.cookie,
+    },
+    responseType: "arraybuffer",
+  });
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", "inline; filename=order.pdf");
+  res.send(resp.data);
+}
 
 module.exports = {
-  getOngoingComplaints,
-  getExecutionCases,
-  getRegistrationAgentCases,
-  getRegistrationProjectCases,
-  getGeneralAgentCases,
-  getGeneralProjectCases,
-  getSuoMotoAgent,
-  getSuoMotoProject,
-  getAoSuoMotoProject,
-  getSuoMotoGeneral,
-
-  // NEW
-  getDisposedCases,
+  generateCaptcha,
+  submitSearch,
+  debugSession,
+  findViewAction,
+  getCaseDetails,
+  getHearingDetails,
+  downloadOrder,
+  advocateAutocomplete,
 };
+
+///////
