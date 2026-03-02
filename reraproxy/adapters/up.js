@@ -388,6 +388,7 @@ async function generateCaptcha(req, res) {
       .json({ error: "generateCaptcha failed", details: err.message });
   }
 }
+
 async function submitSearch(req, res) {
   try {
     const { sessionId, captchaText, formFields = {} } = req.body;
@@ -598,6 +599,7 @@ async function findViewAction(req, res) {
     res.status(500).json({ error: err.message });
   }
 }
+
 function extractKeyValueFromTable($, table, out) {
   table.find("tr").each((_, tr) => {
     const tds = $(tr).find("> td");
@@ -768,6 +770,7 @@ function parseAccordion($) {
 
   return sections;
 }
+
 async function refreshToken(sess) {
   const pageResp = await axios.get(TARGET_PAGE, {
     headers: {
@@ -986,6 +989,7 @@ async function getHearingDetails(req, res) {
   res.setHeader("X-UpRera-SessionId", effectiveSessionId);
   res.send(resp.data);
 }
+
 async function downloadOrder(req, res) {
   const { sessionId, url } = req.query;
 
