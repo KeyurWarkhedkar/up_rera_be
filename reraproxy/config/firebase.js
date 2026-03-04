@@ -9,7 +9,6 @@ if (process.env.USE_EMULATOR === "true") {
   });
   module.exports = db;
 } else {
-  // Production on GCP
   admin.initializeApp({
     credential: admin.credential.applicationDefault(),
   });

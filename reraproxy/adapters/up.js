@@ -3,6 +3,7 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 const { v4: uuidv4 } = require("uuid");
 const { URLSearchParams } = require("url");
+const cron = require("node-cron");
 
 const SESSIONS = new Map();
 
@@ -904,7 +905,10 @@ async function getCaseDetails(req) {
     };
   } catch (err) {
     console.error("getCaseDetails error:", err);
-    res.status(500).json({ error: err.message });
+    return {
+      success: false,
+      error: err.message,
+    };
   }
 }
 
