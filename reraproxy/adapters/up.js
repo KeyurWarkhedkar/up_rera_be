@@ -6,6 +6,8 @@ const { URLSearchParams } = require("url");
 
 const SESSIONS = new Map();
 
+const db = require("../config/firebase")
+
 const TARGET_BASE = "https://efilingreat.up.gov.in";
 const TARGET_PAGE = `${TARGET_BASE}/upreat/case_status.php`;
 
@@ -93,9 +95,9 @@ function parseCaseListTable($) {
 
       let text = rawHtml
         ? rawHtml
-            .replace(/<br\s*\/?>/gi, "\n")
-            .replace(/<[^>]+>/g, "")
-            .trim()
+          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<[^>]+>/g, "")
+          .trim()
         : "";
 
       row[header] = text || "—";
@@ -793,16 +795,16 @@ async function refreshToken(sess) {
   sess.tokenFields = formMeta.inputs;
 }
 
-async function getCaseDetails(req, res) {
+async function getCaseDetails(req) {
   try {
-    let { sessionId, filingNo, filing_no } = req.body;
+    let { sessionId, filingNo, filing_no } = req;
     const finalFilingNo = filingNo || filing_no;
 
     if (!finalFilingNo) {
-      return res.status(400).json({
+      return {
         success: false,
         message: "filing_no is required",
-      });
+      };
     }
 
     // ✅ ALWAYS decide effectiveSessionId ONCE
@@ -881,25 +883,25 @@ async function getCaseDetails(req, res) {
       const retryParsed = parseUpReraResponse(retryResp.data);
 
       if (!retryParsed.sections || retryParsed.sections.length === 0) {
-        return res.status(404).json({
+        return {
           success: false,
           message: "No case details found",
-        });
+        };
       }
 
-      return res.json({
+      return {
         success: true,
         sessionId: effectiveSessionId,
         data: retryParsed,
-      });
+      };
     }
 
     // ✅ DO NOT generate sessionId again
-    return res.json({
+    return {
       success: true,
       sessionId: effectiveSessionId,
       data: parsed,
-    });
+    };
   } catch (err) {
     console.error("getCaseDetails error:", err);
     res.status(500).json({ error: err.message });
@@ -917,6 +919,7 @@ async function debugSession(req, res) {
 
   res.json(sess);
 }
+
 function normalizeDate(ddmmyyyy) {
   const [dd, mm, yyyy] = ddmmyyyy.split("/");
   return `${yyyy}-${mm}-${dd}`;
@@ -1039,6 +1042,141 @@ async function downloadOrder(req, res) {
   res.setHeader("Content-Disposition", "inline; filename=order.pdf");
   res.send(resp.data);
 }
+
+function normalize(str) {
+  return str?.replace(/\u00A0/g, " ").trim().toLowerCase();
+}
+
+function getNextHearingDate(sections) {
+  if (!sections) return null;
+
+  for (const section of sections) {
+    if (normalize(section.title).includes("next hearing")) {
+      for (const key in section.data) {
+        if (normalize(key).includes("hearing date")) {
+          return section.data[key];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function getFirstHearingCoram(sections) {
+  if (!sections) return null;
+
+  for (const section of sections) {
+    if (normalize(section.title).includes("first hearing details")) {
+      for (const key in section.data) {
+        if (normalize(key).includes("coram")) {
+          return section.data[key];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function getLastHearingCoram(sections) {
+  if (!sections) return null;
+
+  for (const section of sections) {
+    if (normalize(section.title).includes("last hearing details")) {
+      for (const key in section.data) {
+        if (normalize(key).includes("coram")) {
+          return section.data[key];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+
+async function caseSyncCronJob() {
+  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+    console.error("FIRESTORE_EMULATOR_HOST is not set. Aborting to protect production.");
+    return;
+  }
+  let currentSessionId = null;
+  try {
+    const pendingCasesSnap = await db.collection("pending")
+      .where("caseType", "==", "RERA")
+      .get();
+
+    for (const doc of pendingCasesSnap.docs) {
+      const data = doc.data();
+      const caseId = doc.id;
+
+      if (!data.filingNo) continue; //Skip invalid docs
+
+      try {
+        //Call API
+        const apiResponse = await getCaseDetails({
+          filingNo: data.filingNo,
+          sessionId: currentSessionId,
+        });
+
+        //Update session if API returns a new one
+        if (apiResponse.sessionId) currentSessionId = apiResponse.sessionId;
+
+        //Extract data to be updated from API response
+        const nextHearingDate = getNextHearingDate(apiResponse.data.sections);
+        const firstHearingDateCoram = getFirstHearingCoram(apiResponse.data.sections);
+        const lastHearingDateCoram = getLastHearingCoram(apiResponse.data.sections);
+
+        if (data.rawReraData && Array.isArray(data.rawReraData.sections)) {
+          if (firstHearingDateCoram && data.rawReraData.sections[3]?.data) {
+            data.rawReraData.sections[3].data.Coram = firstHearingDateCoram;
+            console.log(`Updated first hearing Coram in memory`);
+          }
+
+          if (lastHearingDateCoram && data.rawReraData.sections[4]?.data) {
+            data.rawReraData.sections[4].data.Coram = lastHearingDateCoram;
+            console.log(`Updated last hearing Coram in memory`);
+          }
+        }
+
+        //Update top-level fields in memory
+        if (nextHearingDate) {
+          data.previousHearingDate = data.nextHearingDate;
+          data.nextHearingDate = nextHearingDate;
+          console.log(`Updated nextHearingDate in memory`);
+        }
+
+        //Write the whole document back
+        await doc.ref.set(data, { merge: true }); // merge: true avoids overwriting fields you didn't touch
+        console.log(`Case ${caseId} updated successfully`);
+
+        //If the case is disposed then move it from 'pending' collection to 'disposed' collection
+        let caseStatus = apiResponse.data.sections[0].data["Case Status"].toLowerCase();
+        if (caseStatus === "disposed") {
+          let arrayToBeUpdated = data.rawReraData.sections[0];
+          let normalizedField = "Case Status".replace(/\u00A0/g, " ").trim();
+          arrayToBeUpdated.data[normalizedField] = "Disposed";
+          await doc.ref.set(data, { merge: true });
+          await db.collection("disposed").doc(caseId).set(data);
+          console.log(`Document ${caseId} copied to disposed`);
+
+          //Delete it from the old collection
+          await doc.ref.delete();
+          console.log(`Document ${caseId} removed from pending`);
+        }
+      } catch (err) {
+        console.error(`Failed to sync case ${caseId}:`, err.message);
+      }
+    }
+
+    console.log("Next hearing sync completed.");
+  } catch (err) {
+    console.error("Error fetching pending cases:", err.message);
+  }
+}
+
+cron.schedule('0 0 * * *', () => {
+  console.log("Starting case sync cron job at", new Date());
+  caseSyncCronJob().catch(err => console.error("Cron job failed:", err));
+});
 
 module.exports = {
   generateCaptcha,

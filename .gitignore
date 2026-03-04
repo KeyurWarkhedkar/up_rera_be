@@ -1,3 +1,12 @@
 serviceAccountKey.json
 node_modules/
 .idea
+serviceAccountKey.json
+.env
+firebase.json
+.firebaserc
+firebase-debug.log
+firestore-debug.log
+firestore.indexes.json
+firestore.rules
+emulator-data/

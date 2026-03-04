@@ -1,10 +1,18 @@
 const admin = require("firebase-admin");
-const serviceAccount = require("../../serviceAccountKey.json");
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
-});
+if (process.env.USE_EMULATOR === "true") {
+  admin.initializeApp({ projectId: "demo-project" });
+  const db = admin.firestore();
+  db.settings({
+    host: process.env.FIRESTORE_EMULATOR_HOST,
+    ssl: false,
+  });
+  module.exports = db;
+} else {
+  // Production on GCP
+  admin.initializeApp({
+    credential: admin.credential.applicationDefault(),
+  });
 
-const db = admin.firestore();
-
-module.exports = db;
+  module.exports = admin.firestore();
+}

@@ -3,6 +3,7 @@ const express = require("express");
 const router = express.Router();
 
 const up = require("../adapters/up");
+const up_controller = require("../controllers/up_controller")
 
 /* ---------------- UP RERA ROUTES ---------------- */
 
@@ -13,7 +14,7 @@ router.get("/generateCaptcha", up.generateCaptcha);
 router.post("/submitSearch", up.submitSearch);
 
 // GET CASE DETAILS ✅🔥
-router.post("/getCaseDetails", up.getCaseDetails);
+router.post("/getCaseDetails", up_controller.getCaseDetailsController);
 
 // DEBUG SESSION
 router.get("/debugSession/:sessionId", up.debugSession);
