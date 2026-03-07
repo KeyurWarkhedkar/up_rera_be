@@ -1051,11 +1051,11 @@ function normalize(str) {
   return str?.replace(/\u00A0/g, " ").trim().toLowerCase();
 }
 
-function getNextHearingDate(sections) {
+function getLastHearingDate(sections) {
   if (!sections) return null;
 
   for (const section of sections) {
-    if (normalize(section.title).includes("next hearing")) {
+    if (normalize(section.title).includes("last hearing details")) {
       for (const key in section.data) {
         if (normalize(key).includes("hearing date")) {
           return section.data[key];
@@ -1066,13 +1066,13 @@ function getNextHearingDate(sections) {
   return null;
 }
 
-function getFirstHearingCoram(sections) {
+function getNextHearingDate(sections) {
   if (!sections) return null;
 
   for (const section of sections) {
-    if (normalize(section.title).includes("first hearing details")) {
+    if (normalize(section.title).includes("next hearing details")) {
       for (const key in section.data) {
-        if (normalize(key).includes("coram")) {
+        if (normalize(key).includes("hearing date")) {
           return section.data[key];
         }
       }
@@ -1096,12 +1096,23 @@ function getLastHearingCoram(sections) {
   return null;
 }
 
+function getNextHearingCoram(sections) {
+  if (!sections) return null;
+
+  for (const section of sections) {
+    if (normalize(section.title).includes("next hearing details")) {
+      for (const key in section.data) {
+        if (normalize(key).includes("coram")) {
+          return section.data[key];
+        }
+      }
+    }
+  }
+  return null;
+}
+
 
 async function caseSyncCronJob() {
-  if (!process.env.FIRESTORE_EMULATOR_HOST) {
-    console.error("FIRESTORE_EMULATOR_HOST is not set. Aborting to protect production.");
-    return;
-  }
   let currentSessionId = null;
   try {
     const pendingCasesSnap = await db.collection("pending")
@@ -1126,26 +1137,39 @@ async function caseSyncCronJob() {
 
         //Extract data to be updated from API response
         const nextHearingDate = getNextHearingDate(apiResponse.data.sections);
-        const firstHearingDateCoram = getFirstHearingCoram(apiResponse.data.sections);
+        const lastHearingDate = getLastHearingDate(apiResponse.data.sections);
+        const nextHearingDateCoram = getNextHearingCoram(apiResponse.data.sections);
         const lastHearingDateCoram = getLastHearingCoram(apiResponse.data.sections);
 
         if (data.rawReraData && Array.isArray(data.rawReraData.sections)) {
-          if (firstHearingDateCoram && data.rawReraData.sections[3]?.data) {
-            data.rawReraData.sections[3].data.Coram = firstHearingDateCoram;
-            console.log(`Updated first hearing Coram in memory`);
+          if (nextHearingDateCoram && data.rawReraData.sections[5]?.data) {
+            if(data.rawReraData.sections[5]?.type === "key-value") {
+              data.rawReraData.sections[5].data.Coram = nextHearingDateCoram;
+              console.log(`Updated next hearing Coram in memory`);
+            }
           }
 
           if (lastHearingDateCoram && data.rawReraData.sections[4]?.data) {
-            data.rawReraData.sections[4].data.Coram = lastHearingDateCoram;
-            console.log(`Updated last hearing Coram in memory`);
+            if(data.rawReraData.sections[4]?.type === "key-value") {
+              data.rawReraData.sections[4].data.Coram = lastHearingDateCoram;
+              console.log(`Updated last hearing Coram in memory`);
+            }
           }
         }
 
         //Update top-level fields in memory
-        if (nextHearingDate) {
-          data.previousHearingDate = data.nextHearingDate;
+        if (nextHearingDate && data.rawReraData.sections[5]?.type === "key-value") {
           data.nextHearingDate = nextHearingDate;
+          let normalizedField = "Hearing Date".replace(/\u00A0/g, " ").trim();
+          data.rawReraData.sections[5].data[normalizedField] = nextHearingDate;
           console.log(`Updated nextHearingDate in memory`);
+        }
+
+        if (lastHearingDate && data.rawReraData.sections[4]?.type === "key-value") {
+          data.previousHearingDate = lastHearingDate;
+          let normalizedField = "Hearing Date".replace(/\u00A0/g, " ").trim();
+          data.rawReraData.sections[4].data[normalizedField] = lastHearingDate;
+          console.log(`Updated lastHearingDate in memory`);
         }
 
         //Write the whole document back
