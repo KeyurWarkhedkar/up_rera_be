@@ -9,8 +9,10 @@ if (process.env.USE_EMULATOR === "true") {
   });
   module.exports = db;
 } else {
+  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || "{}");
+
   admin.initializeApp({
-    credential: admin.credential.applicationDefault(),
+    credential: admin.credential.cert(serviceAccount),
   });
 
   module.exports = admin.firestore();
